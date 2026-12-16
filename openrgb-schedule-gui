@@ -1,0 +1,560 @@
+#!/usr/bin/python3
+"""GTK window for OpenRGB Schedule Manager.
+
+Edits ~/.config/openrgb_schedule.conf. All scheduling decisions are made by the
+openrgb-scheduler script next to this file, so the preview always matches it.
+"""
+
+import os
+import subprocess
+from datetime import datetime
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango, PangoCairo  # noqa: E402
+
+CONF = os.path.expanduser("~/.config/openrgb_schedule.conf")
+ENGINE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "openrgb-scheduler")
+
+DAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+DAY_CHOICES = ["Everyday", "Weekdays (Mon-Fri)", "Weekends (Sat-Sun)"] + DAY_NAMES
+DAY = 1440
+WEEK = 7 * DAY
+
+# Only used to tell profiles apart in the window; not the colors of the lights.
+PALETTE = ["#2F6FC9", "#C2541B", "#23815A", "#9A48B8", "#8F6A00", "#C23A6C", "#1C7C8C", "#6B5DD3"]
+
+CSS = b"""
+.now-profile { font-size: 150%; font-weight: bold; }
+.slot-time { font-size: 120%; font-weight: bold; font-feature-settings: "tnum"; }
+"""
+
+
+def engine_lines(option):
+    result = subprocess.run([ENGINE, option], capture_output=True, text=True, check=False)
+    return result.stdout.splitlines()
+
+
+def read_slots():
+    """Return the schedule as a list of (days, "HH:MM", profile), ordered by time."""
+    slots = []
+    try:
+        with open(CONF, encoding="utf-8") as conf:
+            for line in conf:
+                parts = line.rstrip("\n").split("|", 2)
+                if len(parts) == 3 and parts[0]:
+                    slots.append(tuple(parts))
+    except FileNotFoundError:
+        pass
+    return sort_slots(slots)
+
+
+def sort_slots(slots):
+    def key(slot):
+        days = DAY_CHOICES.index(slot[0]) if slot[0] in DAY_CHOICES else len(DAY_CHOICES)
+        return slot[1].zfill(5), days
+
+    return sorted(slots, key=key)
+
+
+def write_slots(slots):
+    # Replace in one step so the timer never reads a half-written file
+    target = os.path.realpath(CONF)
+    with open(target + ".tmp", "w", encoding="utf-8") as conf:
+        conf.writelines("|".join(slot) + "\n" for slot in slots)
+    os.replace(target + ".tmp", target)
+
+
+def minute_of_week():
+    now = datetime.now()
+    return now.weekday() * DAY + now.hour * 60 + now.minute
+
+
+def describe_minute(minute, now):
+    """Name a minute of the week relative to now, e.g. "today at 21:00"."""
+    clock = f"{minute % DAY // 60:02d}:{minute % 60:02d}"
+    days_ahead = (minute // DAY - now // DAY) % 7
+    if days_ahead == 0 and minute <= now:
+        return f"next {DAY_NAMES[minute // DAY]} at {clock}"
+    if days_ahead == 0:
+        return f"today at {clock}"
+    if days_ahead == 1:
+        return f"tomorrow at {clock}"
+    return f"{DAY_NAMES[minute // DAY]} at {clock}"
+
+
+def rgba(color):
+    value = Gdk.RGBA()
+    value.parse(color)
+    return value
+
+
+def icon_button(icon, tooltip, handler):
+    button = Gtk.Button.new_from_icon_name(icon, Gtk.IconSize.BUTTON)
+    button.set_relief(Gtk.ReliefStyle.NONE)
+    button.set_valign(Gtk.Align.CENTER)
+    button.set_tooltip_text(tooltip)
+    button.get_accessible().set_name(tooltip)
+    button.connect("clicked", handler)
+    return button
+
+
+def swatch(color, size=14):
+    area = Gtk.DrawingArea()
+    area.set_size_request(size, size)
+    area.set_valign(Gtk.Align.CENTER)
+
+    def draw(_area, cr):
+        Gdk.cairo_set_source_rgba(cr, rgba(color))
+        cr.arc(size / 2, size / 2, size / 2, 0, 6.2832)
+        cr.fill()
+
+    area.connect("draw", draw)
+    return area
+
+
+class WeekView(Gtk.DrawingArea):
+    """Seven day rows showing which profile is active at each hour."""
+
+    LABEL_WIDTH = 44
+    AXIS_HEIGHT = 20
+    ROW_HEIGHT = 24
+    GAP = 4
+
+    def __init__(self):
+        super().__init__()
+        self.segments = []
+        self.colors = {}
+        self.now = 0
+        self.set_size_request(480, 7 * (self.ROW_HEIGHT + self.GAP) + self.AXIS_HEIGHT)
+        self.set_has_tooltip(True)
+        self.connect("draw", self.on_draw)
+        self.connect("query-tooltip", self.on_tooltip)
+        self.get_accessible().set_name("Week overview")
+
+    def update(self, segments, colors, now):
+        self.segments, self.colors, self.now = segments, colors, now
+        self.queue_draw()
+
+    def track_width(self):
+        return self.get_allocated_width() - self.LABEL_WIDTH - 8
+
+    def text(self, cr, text, x, center_y, color, bold=False, max_width=None, align=0.0):
+        """Draw one line of text, or nothing if it is wider than max_width."""
+        layout = self.create_pango_layout(text)
+        font = self.get_pango_context().get_font_description().copy()
+        font.set_size(int(font.get_size() * 0.85))
+        font.set_weight(Pango.Weight.BOLD if bold else Pango.Weight.NORMAL)
+        layout.set_font_description(font)
+        width, height = layout.get_pixel_size()
+        if max_width is not None and width > max_width:
+            return
+        Gdk.cairo_set_source_rgba(cr, color)
+        cr.move_to(x - width * align, center_y - height / 2)
+        PangoCairo.show_layout(cr, layout)
+
+    def on_draw(self, _widget, cr):
+        foreground = self.get_style_context().get_color(Gtk.StateFlags.NORMAL)
+        muted = foreground.copy()
+        muted.alpha = 0.6
+        grid = foreground.copy()
+        grid.alpha = 0.12
+        white = rgba("#ffffff")
+        left, width = self.LABEL_WIDTH, self.track_width()
+        pitch = self.ROW_HEIGHT + self.GAP
+        today = self.now // DAY
+
+        for day in range(7):
+            top = day * pitch
+            color = foreground if day == today else muted
+            self.text(cr, DAY_NAMES[day][:3], 0, top + self.ROW_HEIGHT / 2, color, bold=day == today)
+            Gdk.cairo_set_source_rgba(cr, grid)
+            cr.rectangle(left, top, width, self.ROW_HEIGHT)
+            cr.fill()
+
+        for start, end, profile in self.segments:
+            while start < end:
+                day = start // DAY
+                stop = min(end, (day + 1) * DAY)
+                x = left + (start % DAY) / DAY * width
+                w = (stop - start) / DAY * width
+                top = day * pitch
+                Gdk.cairo_set_source_rgba(cr, rgba(self.colors[profile]))
+                cr.rectangle(x, top, max(w - 1, 1), self.ROW_HEIGHT)
+                cr.fill()
+                # Blocks too narrow for the name are covered by the legend and tooltip
+                self.text(cr, profile, x + 7, top + self.ROW_HEIGHT / 2, white, True, w - 14)
+                start = stop
+
+        axis_y = 7 * pitch + self.AXIS_HEIGHT / 2 - 2
+        for hour in range(0, 25, 6):
+            align = {0: 0.0, 24: 1.0}.get(hour, 0.5)
+            self.text(cr, f"{hour:02d}:00", left + hour / 24 * width, axis_y, muted, align=align)
+
+        x = round(left + (self.now % DAY) / DAY * width)
+        top = today * pitch
+        for color, line_width in ((rgba("#000000"), 4), (white, 2)):
+            Gdk.cairo_set_source_rgba(cr, color)
+            cr.set_line_width(line_width)
+            cr.move_to(x, top - 2)
+            cr.line_to(x, top + self.ROW_HEIGHT + 2)
+            cr.stroke()
+
+    def on_tooltip(self, _widget, x, y, _keyboard, tooltip):
+        day = int(y // (self.ROW_HEIGHT + self.GAP))
+        position = (x - self.LABEL_WIDTH) / self.track_width()
+        if day > 6 or not 0 <= position < 1:
+            return False
+        minute = int(day * DAY + position * DAY)
+        for start, end, profile in self.segments:
+            if start <= minute < end:
+                clock = f"{minute % DAY // 60:02d}:{minute % 60:02d}"
+                tooltip.set_text(f"{DAY_NAMES[day]} {clock}\n{profile}")
+                return True
+        return False
+
+
+class SlotDialog(Gtk.Dialog):
+    def __init__(self, parent, profiles, slots, current=None):
+        super().__init__(
+            title="Edit time slot" if current else "Add time slot",
+            transient_for=parent, modal=True, use_header_bar=True, resizable=False)
+        self.others = [slot for slot in slots if slot != current]
+        self.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        save = self.add_button("Save" if current else "Add", Gtk.ResponseType.OK)
+        save.get_style_context().add_class("suggested-action")
+        self.set_default_response(Gtk.ResponseType.OK)
+
+        if current:
+            days, time, profile = current
+            hour, minute = (int(part) for part in time.split(":"))
+            if profile not in profiles:
+                profiles = [profile] + profiles
+        else:
+            days, profile = DAY_CHOICES[0], profiles[0]
+            hour, minute = (datetime.now().hour + 1) % 24, 0
+
+        self.days = self.combo(DAY_CHOICES, days)
+        self.profile = self.combo(profiles, profile)
+        self.hour = self.spin(23, hour, "Hour")
+        self.minute = self.spin(59, minute, "Minute")
+        time_box = Gtk.Box(spacing=6)
+        for widget in (self.hour, Gtk.Label(label=":"), self.minute):
+            time_box.pack_start(widget, False, False, 0)
+
+        grid = Gtk.Grid(row_spacing=12, column_spacing=12, border_width=18)
+        rows = (("Days", self.days), ("Starts at", time_box), ("Profile", self.profile))
+        for row, (text, widget) in enumerate(rows):
+            label = Gtk.Label(label=text, xalign=1.0)
+            label.get_style_context().add_class("dim-label")
+            label.set_mnemonic_widget(self.hour if widget is time_box else widget)
+            grid.attach(label, 0, row, 1, 1)
+            grid.attach(widget, 1, row, 1, 1)
+
+        self.note = Gtk.Label(xalign=0.0, wrap=True, max_width_chars=36)
+        grid.attach(self.note, 0, len(rows), 2, 1)
+        self.get_content_area().add(grid)
+
+        self.days.connect("changed", self.check_conflict)
+        self.hour.connect("value-changed", self.check_conflict)
+        self.minute.connect("value-changed", self.check_conflict)
+        self.show_all()
+        self.check_conflict()
+        self.hour.grab_focus()  # so typing a time and pressing Enter works
+
+    @staticmethod
+    def combo(values, active):
+        combo = Gtk.ComboBoxText(hexpand=True)
+        for value in values:
+            combo.append_text(value)
+        combo.set_active(values.index(active))
+        return combo
+
+    @staticmethod
+    def spin(upper, value, name):
+        spin = Gtk.SpinButton.new_with_range(0, upper, 1)
+        spin.set_orientation(Gtk.Orientation.HORIZONTAL)
+        spin.set_width_chars(2)
+        spin.set_wrap(True)
+        spin.set_numeric(True)
+        spin.set_activates_default(True)
+        spin.get_accessible().set_name(name)
+
+        def two_digits(button):
+            button.set_text(f"{button.get_value_as_int():02d}")
+            return True
+
+        spin.connect("output", two_digits)
+        spin.set_value(value)
+        two_digits(spin)
+        return spin
+
+    def get_slot(self):
+        self.hour.update()
+        self.minute.update()
+        time = f"{self.hour.get_value_as_int():02d}:{self.minute.get_value_as_int():02d}"
+        return self.days.get_active_text(), time, self.profile.get_active_text()
+
+    def check_conflict(self, *_args):
+        days, time, _profile = self.get_slot()
+        replaced = [slot[2] for slot in self.others if slot[:2] == (days, time)]
+        self.note.set_text(f"This replaces the existing {time} slot ({replaced[0]})." if replaced else "")
+        self.note.set_visible(bool(replaced))
+
+
+class ScheduleWindow(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="OpenRGB Schedule Manager")
+        self.set_default_size(660, 780)
+        self.set_icon_name("openrgb")
+        self.shown = None
+        self.undo_slots = None
+        self.applying = False
+        self.apply_queued = None
+
+        header = Gtk.HeaderBar(title="OpenRGB Schedule Manager", show_close_button=True,
+                               subtitle="Version " + "".join(engine_lines("--version")))
+        add = Gtk.Button.new_with_mnemonic("_Add slot")
+        add.get_style_context().add_class("suggested-action")
+        add.connect("clicked", self.on_add)
+        header.pack_start(add)
+        self.add_button = add
+        self.apply_button = Gtk.Button.new_with_mnemonic("Apply _now")
+        self.apply_button.set_tooltip_text("Send the scheduled profile to your devices again")
+        self.apply_button.connect("clicked", lambda _button: self.apply("--apply"))
+        header.pack_end(self.apply_button)
+        self.set_titlebar(header)
+
+        self.info = Gtk.InfoBar(show_close_button=True, no_show_all=True)
+        self.info_label = Gtk.Label(xalign=0.0, wrap=True, visible=True)
+        self.info.get_content_area().add(self.info_label)
+        self.undo_button = self.info.add_button("Undo", Gtk.ResponseType.ACCEPT)
+        self.info.connect("response", self.on_info_response)
+
+        self.now_box = Gtk.Box(spacing=12)
+        self.week = WeekView()
+        self.legend = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, column_spacing=12,
+                                  row_spacing=2, max_children_per_line=8, margin_start=WeekView.LABEL_WIDTH)
+        week_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        week_box.add(self.week)
+        week_box.add(self.legend)
+        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.list.connect("row-activated", lambda _list, row: self.edit(row.slot))
+        self.list.set_header_func(
+            lambda row, before: row.set_header(Gtk.Separator() if before else None))
+        empty = Gtk.Label(label="No time slots yet. Add one to start scheduling.", margin=24, visible=True)
+        empty.get_style_context().add_class("dim-label")
+        self.list.set_placeholder(empty)
+
+        frame = Gtk.Frame(valign=Gtk.Align.START)
+        frame.add(self.list)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, border_width=18)
+        for widget in (self.now_box, week_box, frame):
+            content.pack_start(widget, False, False, 0)
+        scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroller.add(content)
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        outer.pack_start(self.info, False, False, 0)
+        outer.pack_start(scroller, True, True, 0)
+        self.add(outer)
+
+        self.refresh()
+        # Follow the clock, and pick up profiles saved in OpenRGB meanwhile
+        GLib.timeout_add_seconds(15, self.refresh)
+
+    def refresh(self):
+        self.slots = read_slots()
+        self.profiles = engine_lines("--profiles")
+        events = []
+        for line in engine_lines("--timeline"):
+            minute, profile = line.split("|", 1)
+            events.append((int(minute), profile))
+
+        names = sorted(set(self.profiles) | {slot[2] for slot in self.slots})
+        self.colors = {name: PALETTE[i % len(PALETTE)] for i, name in enumerate(names)}
+        now = minute_of_week()
+
+        segments = []
+        if events and events[0][0] > 0:
+            segments.append((0, events[0][0], events[-1][1]))
+        for i, (start, profile) in enumerate(events):
+            segments.append((start, events[i + 1][0] if i + 1 < len(events) else WEEK, profile))
+        merged = []
+        for start, end, profile in segments:
+            if merged and merged[-1][2] == profile:
+                merged[-1] = (merged[-1][0], end, profile)
+            else:
+                merged.append((start, end, profile))
+
+        self.week.update(merged, self.colors, now)
+        self.show_now(merged, now)
+        self.add_button.set_sensitive(bool(self.profiles))
+        self.add_button.set_tooltip_text(
+            None if self.profiles else "Save a profile in OpenRGB first, then it will show up here")
+        self.apply_button.set_sensitive(bool(events) and not self.applying)
+
+        if self.shown != (self.slots, self.profiles):
+            self.shown = (self.slots, self.profiles)
+            for row in self.list.get_children():
+                row.destroy()
+            for slot in self.slots:
+                self.list.add(self.make_row(slot))
+            self.list.show_all()
+            self.show_legend(merged)
+        return True
+
+    def show_legend(self, segments):
+        for child in self.legend.get_children():
+            child.destroy()
+        for profile in sorted({segment[2] for segment in segments}):
+            box = Gtk.Box(spacing=6)
+            box.add(swatch(self.colors[profile], 12))
+            box.add(Gtk.Label(label=profile, xalign=0.0, ellipsize=Pango.EllipsizeMode.END,
+                              width_chars=min(len(profile), 36)))
+            self.legend.add(Gtk.FlowBoxChild(child=box, can_focus=False))
+        self.legend.show_all()
+
+    def show_now(self, segments, now):
+        for child in self.now_box.get_children():
+            child.destroy()
+        current = next((seg[2] for seg in segments if seg[0] <= now < seg[1]), None)
+        if current is None:
+            title, detail = "Nothing scheduled", "Your lights are left as they are."
+        else:
+            title = current
+            changes = [(seg[0], seg[2]) for i, seg in enumerate(segments)
+                       if seg[2] != segments[i - 1][2]]
+            if changes:
+                minute, profile = min(changes, key=lambda change: (change[0] - now - 1) % WEEK)
+                detail = f"Changes to {profile} {describe_minute(minute, now)}"
+            else:
+                detail = "Active all week"
+            self.now_box.pack_start(swatch(self.colors[current], 28), False, False, 0)
+
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        title_label = Gtk.Label(label=title, xalign=0.0, ellipsize=Pango.EllipsizeMode.END)
+        title_label.get_style_context().add_class("now-profile")
+        detail_label = Gtk.Label(label=detail, xalign=0.0, ellipsize=Pango.EllipsizeMode.END)
+        detail_label.get_style_context().add_class("dim-label")
+        text.add(title_label)
+        text.add(detail_label)
+        self.now_box.pack_start(text, True, True, 0)
+        self.now_box.show_all()
+
+    def make_row(self, slot):
+        days, time, profile = slot
+        box = Gtk.Box(spacing=12, margin=8, margin_start=14)
+        time_label = Gtk.Label(label=time, xalign=0.0)
+        time_label.get_style_context().add_class("slot-time")
+        box.pack_start(time_label, False, False, 0)
+        days_label = Gtk.Label(label=days, xalign=0.0, width_chars=20)
+        box.pack_start(days_label, False, False, 0)
+        box.pack_start(swatch(self.colors[profile]), False, False, 0)
+        box.pack_start(Gtk.Label(label=profile, xalign=0.0, ellipsize=Pango.EllipsizeMode.END), False, False, 0)
+        if profile not in self.profiles:
+            warning = Gtk.Image.new_from_icon_name("dialog-warning-symbolic", Gtk.IconSize.BUTTON)
+            missing = Gtk.Label(label="Missing")
+            missing.get_style_context().add_class("dim-label")
+            for widget in (warning, missing):
+                widget.set_tooltip_text("This profile was not found in OpenRGB")
+                box.pack_start(widget, False, False, 0)
+        box.pack_end(icon_button("edit-delete-symbolic", f"Delete {time} slot",
+                                 lambda _button: self.delete(slot)), False, False, 0)
+        box.pack_end(icon_button("document-edit-symbolic", f"Edit {time} slot",
+                                 lambda _button: self.edit(slot)), False, False, 0)
+        row = Gtk.ListBoxRow()
+        row.slot = slot
+        row.add(box)
+        return row
+
+    def save(self, slots):
+        try:
+            write_slots(sort_slots(slots))
+        except OSError as error:
+            self.show_message(f"Could not save the schedule: {error.strerror}", Gtk.MessageType.ERROR)
+            return False
+        self.refresh()
+        self.apply()
+        return True
+
+    def run_dialog(self, current=None):
+        dialog = SlotDialog(self, self.profiles, self.slots, current)
+        slot = dialog.get_slot() if dialog.run() == Gtk.ResponseType.OK else None
+        dialog.destroy()
+        if slot and slot != current:
+            self.info.hide()
+            kept = [other for other in self.slots if other != current and other[:2] != slot[:2]]
+            self.save(kept + [slot])
+
+    def on_add(self, _button):
+        self.run_dialog()
+
+    def edit(self, slot):
+        self.run_dialog(slot)
+
+    def delete(self, slot):
+        before = self.slots
+        if self.save([other for other in before if other != slot]):
+            self.undo_slots = before
+            self.show_message(f"Deleted the {slot[1]} slot ({slot[0]}, {slot[2]}).",
+                              Gtk.MessageType.INFO, undo=True)
+
+    def show_message(self, text, kind, undo=False):
+        self.info_label.set_text(text)
+        self.info.set_message_type(kind)
+        self.undo_button.set_visible(undo)
+        self.info.show()
+
+    def on_info_response(self, _bar, response):
+        self.info.hide()
+        if response == Gtk.ResponseType.ACCEPT:
+            self.save(self.undo_slots)
+
+    def apply(self, option=None):
+        """Run the engine in the background. Without --apply it only acts if the profile changed."""
+        if self.applying:
+            self.apply_queued = (option,)
+            return
+        self.applying = True
+        self.apply_button.set_sensitive(False)
+        self.apply_button.set_label("Applying…")
+        process = Gio.Subprocess.new([ENGINE] + ([option] if option else []),
+                                     Gio.SubprocessFlags.STDERR_PIPE)
+        process.communicate_utf8_async(None, None, self.on_applied)
+
+    def on_applied(self, process, result):
+        _ok, _out, error = process.communicate_utf8_finish(result)
+        self.applying = False
+        self.apply_button.set_label("Apply _now")
+        self.apply_button.set_use_underline(True)
+        self.apply_button.set_sensitive(bool(self.slots))
+        if not process.get_successful():
+            self.show_message((error or "").strip() or "The profile could not be applied.",
+                              Gtk.MessageType.WARNING)
+        if self.apply_queued:
+            option, = self.apply_queued
+            self.apply_queued = None
+            self.apply(option)
+
+
+class ScheduleApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="io.github.socialsparky.OpenRGBScheduleManager")
+
+    def do_activate(self):
+        window = self.get_active_window()
+        if not window:
+            provider = Gtk.CssProvider()
+            provider.load_from_data(CSS)
+            Gtk.StyleContext.add_provider_for_screen(
+                Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            window = ScheduleWindow(self)
+            window.show_all()
+        window.present()
+
+
+if __name__ == "__main__":
+    ScheduleApp().run()

@@ -1,205 +1,152 @@
 #!/usr/bin/env bash
+#
+# OpenRGB Schedule Manager - scheduling engine
+#
+#   openrgb-scheduler             Apply the scheduled profile if it changed or the PC slept (run by the timer)
+#   openrgb-scheduler --gui       Open the schedule window
+#   openrgb-scheduler --apply     Re-apply the scheduled profile even if it has not changed
+#   openrgb-scheduler --profiles  List the saved OpenRGB profiles
+#   openrgb-scheduler --timeline  Print the week as "minute-of-week|profile" lines (0 = Monday 00:00)
+#   openrgb-scheduler --version   Print the version
+#   openrgb-scheduler HHMM        Evaluate as if it were HHMM today
 
+VERSION="1.2.0"
 CONF="$HOME/.config/openrgb_schedule.conf"
 STATE="/tmp/openrgb_current_profile_${USER}"
 mkdir -p "$HOME/.config"
 
-find_orp_files() {
-    find "$HOME/.config/OpenRGB" "$HOME/.var/app/org.openrgb.OpenRGB/config/OpenRGB" \
-        -maxdepth 1 -name "*.orp" -printf "%f\n" 2>/dev/null | sed 's/\.orp$//' | sort -u
+# OpenRGB 1.0+ keeps profiles in profiles/*.json; older versions use *.orp
+find_profiles() {
+    local dir
+    for dir in "$HOME/.config/OpenRGB" "$HOME/.var/app/org.openrgb.OpenRGB/config/OpenRGB"; do
+        find "$dir/profiles" -maxdepth 1 -name "*.json" -printf "%f\n" 2>/dev/null | sed 's/\.json$//'
+        find "$dir" -maxdepth 1 -name "*.orp" -printf "%f\n" 2>/dev/null | sed 's/\.orp$//'
+    done | sort -u
 }
 
+# Returns 127 if OpenRGB is not installed, 1 if the profile could not be loaded
 run_openrgb() {
+    local cmd output
     if command -v openrgb >/dev/null 2>&1; then
-        openrgb --noautoconnect --profile "$1" >/dev/null 2>&1
+        cmd=(openrgb)
     elif flatpak info org.openrgb.OpenRGB >/dev/null 2>&1; then
-        flatpak run org.openrgb.OpenRGB --noautoconnect --profile "$1" >/dev/null 2>&1
+        cmd=(flatpak run org.openrgb.OpenRGB)
+    else
+        echo "OpenRGB was not found (checked for a native install and the Flatpak)." >&2
+        return 127
+    fi
+
+    local known
+    known=$(find_profiles)
+    if [[ -n "$known" ]] && ! grep -qxF -- "$1" <<< "$known"; then
+        echo "Profile \"$1\" no longer exists in OpenRGB." >&2
+        return 1
+    fi
+
+    # OpenRGB exits 0 even when a profile fails to load, so check what it prints
+    output=$("${cmd[@]}" --noautoconnect --profile "$1" 2>&1 9>&-)
+    if grep -q "Profile failed to load" <<< "$output"; then
+        echo "OpenRGB could not load the profile \"$1\"." >&2
+        return 1
     fi
 }
 
-# 1. Initialize or Auto-Upgrade Config
-if [[ ! -f "$CONF" ]]; then
-    FIRST_PROF=$(find_orp_files | head -n 1)
-    [[ -z "$FIRST_PROF" ]] && FIRST_PROF="Default"
-    cat << INIT > "$CONF"
-Everyday|08:00|$FIRST_PROF
-Everyday|21:00|$FIRST_PROF
-INIT
-fi
-
-# Auto-upgrade old configs missing the "Days" column
-sed -i -E 's/^([0-9]{2}:[0-9]{2})\|(.*)$/Everyday|\1|\2/' "$CONF"
-
-sort_conf() {
-    grep -v '^[[:space:]]*$' "$CONF" | sort -t'|' -k2,2 > "${CONF}.tmp" && mv "${CONF}.tmp" "$CONF"
-}
-sort_conf
-
-get_profiles() {
-    local current_first="$1"
-    local list=()
-    [[ -n "$current_first" ]] && list+=("$current_first")
-
-    while IFS= read -r prof; do
-        [[ -n "$prof" && "$prof" != "$current_first" ]] && list+=("$prof")
-    done < <(find_orp_files)
-
-    [[ ${#list[@]} -eq 0 ]] && list=("Default")
-    
-    local IFS='|'
-    echo "${list[*]}"
-}
-
-# 2. Interactive GUI Manager
-if [[ "$1" == "--gui" ]]; then
-    while true; do
-        MENU_ITEMS=()
-        while IFS='|' read -r d t p; do
-            [[ -z "$d" ]] && continue
-            MENU_ITEMS+=("${d} @ ${t}" "$p")
-        done < "$CONF"
-
-        CHOICE=$(zenity --list \
-            --title="OpenRGB Schedule Manager" \
-            --text="💡 Tip: Double-click a time slot to Edit/Delete, or an action below to run it." \
-            --width=550 --height=450 \
-            --column="Schedule (Day @ Time)" --column="OpenRGB Profile" \
-            "${MENU_ITEMS[@]}" \
-            "=========================" "===" \
-            "➕ Add New Slot" "Create a new rule" \
-            "✅ Save & Apply Now" "Apply and exit")
-
-        if [[ -z "$CHOICE" || "$CHOICE" == "✅ Save & Apply Now" ]]; then
-            rm -f "$STATE"
-            break
-        elif [[ "$CHOICE" == *"==="* || "$CHOICE" == *"==="* ]]; then
-            continue
-        elif [[ "$CHOICE" == "➕ Add New Slot" ]]; then
-            PROF_LIST=$(get_profiles "")
-            DAY_LIST="Everyday|Weekdays (Mon-Fri)|Weekends (Sat-Sun)|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday"
-            
-            NEW_ENTRY=$(zenity --forms --title="Add Time Slot" \
-                --text="Set the days, time, and profile:" \
-                --add-combo="Active Days:" --combo-values="$DAY_LIST" \
-                --add-entry="Start Time (HH:MM):" \
-                --add-combo="Select Profile:" --combo-values="$PROF_LIST")
-
-            if [[ -n "$NEW_ENTRY" ]]; then
-                ND=$(echo "$NEW_ENTRY" | cut -d'|' -f1)
-                NT=$(echo "$NEW_ENTRY" | cut -d'|' -f2 | tr -d ' ')
-                NP=$(echo "$NEW_ENTRY" | cut -d'|' -f3 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-                
-                if [[ "$NT" =~ ^([01]?[0-9]|2[0-3]):[0-5][0-9]$ && -n "$NP" && -n "$ND" ]]; then
-                    [[ ${#NT} -eq 4 ]] && NT="0$NT"
-                    grep -v "^${ND}|${NT}|" "$CONF" > "${CONF}.tmp" && mv "${CONF}.tmp" "$CONF"
-                    echo "${ND}|${NT}|${NP}" >> "$CONF"
-                    sort_conf
-                else
-                    zenity --error --text="Invalid format! Check your inputs."
-                fi
-            fi
-        elif [[ -n "$CHOICE" ]]; then
-            # Parse the combined "Day @ Time" string back into variables
-            CUR_DAY=$(echo "$CHOICE" | awk -F' @ ' '{print $1}')
-            CUR_TIME=$(echo "$CHOICE" | awk -F' @ ' '{print $2}')
-            CUR_PROF=$(grep "^${CUR_DAY}|${CUR_TIME}|" "$CONF" | head -n1 | cut -d'|' -f3)
-
-            ACTION=$(zenity --question --title="Manage Slot" \
-                --text="Selected: $CUR_DAY at $CUR_TIME -> $CUR_PROF\n\nWhat would you like to do?" \
-                --ok-label="Edit Slot" \
-                --cancel-label="Cancel" \
-                --extra-button="Delete Slot")
-
-            RET=$?
-            if [[ "$ACTION" == "Delete Slot" ]]; then
-                grep -v "^${CUR_DAY}|${CUR_TIME}|" "$CONF" > "${CONF}.tmp" && mv "${CONF}.tmp" "$CONF"
-            elif [[ $RET -eq 0 ]]; then
-                PROF_LIST=$(get_profiles "$CUR_PROF")
-                DAY_LIST="$CUR_DAY|Everyday|Weekdays (Mon-Fri)|Weekends (Sat-Sun)|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday"
-
-                EDIT_ENTRY=$(zenity --forms --title="Edit Slot" \
-                    --text="Update settings (leave time blank to keep $CUR_TIME):" \
-                    --add-combo="Active Days:" --combo-values="$DAY_LIST" \
-                    --add-entry="Start Time (Current: $CUR_TIME):" \
-                    --add-combo="Select Profile:" --combo-values="$PROF_LIST")
-
-                if [[ -n "$EDIT_ENTRY" ]]; then
-                    ND=$(echo "$EDIT_ENTRY" | cut -d'|' -f1)
-                    NT=$(echo "$EDIT_ENTRY" | cut -d'|' -f2 | tr -d ' ')
-                    NP=$(echo "$EDIT_ENTRY" | cut -d'|' -f3 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-                    
-                    [[ -z "$NT" ]] && NT="$CUR_TIME"
-                    
-                    if [[ "$NT" =~ ^([01]?[0-9]|2[0-3]):[0-5][0-9]$ ]]; then
-                        [[ ${#NT} -eq 4 ]] && NT="0$NT"
-                        grep -v "^${CUR_DAY}|${CUR_TIME}|" "$CONF" > "${CONF}.tmp" && mv "${CONF}.tmp" "$CONF"
-                        echo "${ND}|${NT}|${NP}" >> "$CONF"
-                        sort_conf
-                    else
-                        zenity --error --text="Invalid time format!"
-                    fi
-                fi
-            fi
-        fi
-    done
-fi
-
-# 3. Weekly Time Evaluation Logic (Converts everything to absolute minute of the week)
-DAY_IDX=$(( $(date +%u) - 1 )) # 0=Mon, 6=Sun
-
-if [[ -n "$1" && "$1" != "--gui" ]]; then
-    NOW_H=${1:0:2}
-    NOW_M=${1:2:2}
-else
-    NOW_H=$(date +%H)
-    NOW_M=$(date +%M)
-fi
-CUR_MIN=$(( DAY_IDX * 1440 + 10#$NOW_H * 60 + 10#$NOW_M ))
-
-> /tmp/openrgb_week.tmp
-while IFS='|' read -r days t p; do
-    mins=$(( 10#${t%:*} * 60 + 10#${t#*:} ))
-    
-    # Map the dropdown choices to numerical days of the week (0=Mon, 6=Sun)
-    case "$days" in
-        "Everyday") d_list="0 1 2 3 4 5 6" ;;
-        "Weekdays (Mon-Fri)") d_list="0 1 2 3 4" ;;
-        "Weekends (Sat-Sun)") d_list="5 6" ;;
-        "Monday") d_list="0" ;;
-        "Tuesday") d_list="1" ;;
-        "Wednesday") d_list="2" ;;
-        "Thursday") d_list="3" ;;
-        "Friday") d_list="4" ;;
-        "Saturday") d_list="5" ;;
-        "Sunday") d_list="6" ;;
-        *) d_list="" ;;
-    esac
-
-    for d in $d_list; do
-        echo "$(( d * 1440 + mins ))|$p" >> /tmp/openrgb_week.tmp
-    done
-done < "$CONF"
-
-# Sort the weekly timeline chronologically
-sort -n -t'|' -k1,1 /tmp/openrgb_week.tmp > /tmp/openrgb_week_sorted.tmp
-
-# Find the active profile (defaults to the latest profile in the whole week for Sunday->Monday overnight wrapping)
-PROFILE=$(tail -n 1 /tmp/openrgb_week_sorted.tmp | cut -d'|' -f2)
-
-while IFS='|' read -r slot_min p; do
-    if (( CUR_MIN >= slot_min )); then
-        PROFILE="$p"
+init_conf() {
+    if [[ ! -f "$CONF" ]]; then
+        local first
+        first=$(find_profiles | head -n 1)
+        printf 'Everyday|08:00|%s\nEveryday|21:00|%s\n' "${first:-Default}" "${first:-Default}" > "$CONF"
     fi
-done < /tmp/openrgb_week_sorted.tmp
+
+    # Upgrade v1.0 configs, which had no "Days" column
+    if grep -qE '^[0-9]{2}:[0-9]{2}\|' "$CONF"; then
+        sed -i -E 's/^([0-9]{2}:[0-9]{2})\|(.*)$/Everyday|\1|\2/' "$CONF"
+    fi
+}
+
+# Expand the schedule into one "minute-of-week|profile" line per change. When several
+# slots start at the same minute the most specific one wins: single day > weekdays/weekends > everyday.
+timeline() {
+    local days time profile d_list rank mins d
+    while IFS='|' read -r days time profile || [[ -n "$days" ]]; do
+        [[ "$time" =~ ^([01]?[0-9]|2[0-3]):[0-5][0-9]$ && -n "$profile" ]] || continue
+
+        rank=2
+        case "$days" in
+            "Everyday")           d_list="0 1 2 3 4 5 6"; rank=0 ;;
+            "Weekdays (Mon-Fri)") d_list="0 1 2 3 4"; rank=1 ;;
+            "Weekends (Sat-Sun)") d_list="5 6"; rank=1 ;;
+            "Monday")    d_list="0" ;;
+            "Tuesday")   d_list="1" ;;
+            "Wednesday") d_list="2" ;;
+            "Thursday")  d_list="3" ;;
+            "Friday")    d_list="4" ;;
+            "Saturday")  d_list="5" ;;
+            "Sunday")    d_list="6" ;;
+            *) continue ;;
+        esac
+
+        mins=$(( 10#${time%:*} * 60 + 10#${time#*:} ))
+        for d in $d_list; do
+            echo "$(( d * 1440 + mins ))|$rank|$profile"
+        done
+    done < "$CONF" | sort -t'|' -k1,1n -k2,2nr | awk -F'|' '!seen[$1]++ { print $1 "|" $3 }'
+}
+
+# Milliseconds this PC has spent asleep since boot. BOOTTIME keeps counting during
+# suspend and hibernate, MONOTONIC does not.
+time_asleep() {
+    /usr/bin/python3 -I -S -c 'import time
+print(round((time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC)) * 1000))' 2>/dev/null || echo 0
+}
+
+init_conf
+
+case "$1" in
+    --gui)
+        GUI="$(dirname "$(readlink -f "$0")")/openrgb-schedule-gui"
+        exec /usr/bin/python3 "$GUI"
+        ;;
+    --version) echo "$VERSION"; exit ;;
+    --profiles) find_profiles; exit ;;
+    --timeline) timeline; exit ;;
+    ""|--apply) HHMM=$(date +%H%M) ;;
+    [0-2][0-9][0-5][0-9]) HHMM=$1 ;;
+    *) sed -n '3,11s/^# \{0,1\}//p' "$0"; exit 2 ;;
+esac
+
+# Find the active profile. Before the week's first slot, last week's final slot is still active.
+CUR_MIN=$(( ($(date +%u) - 1) * 1440 + 10#${HHMM:0:2} * 60 + 10#${HHMM:2:2} ))
+PROFILE=$(timeline | awk -F'|' -v now="$CUR_MIN" '
+    $1 <= now { active = $2 }
+    { last = $2 }
+    END { print (active != "" ? active : last) }')
 
 [[ -z "$PROFILE" ]] && exit 0
+[[ "$1" == "$HHMM" ]] && echo "Time evaluated: $1 -> Selected Profile: $PROFILE"
 
-if [[ -n "$1" && "$1" != "--gui" ]]; then
-    echo "Time evaluated: $1 -> Selected Profile: $PROFILE"
+# The window and the timer may both get here; only let one talk to the hardware at a time
+exec 9> "${XDG_RUNTIME_DIR:-/tmp}/openrgb-scheduler-$(id -u).lock"
+flock -w 60 9 || exit 1
+
+{ read -r LAST_PROFILE; read -r LAST_ASLEEP; } 2>/dev/null < "$STATE"
+ASLEEP=$(time_asleep)
+SLEPT=$(( ASLEEP - ${LAST_ASLEEP:-0} ))
+
+if [[ "$1" != "--apply" ]]; then
+    if (( ${SLEPT#-} > 500 )); then
+        # Many devices lose their lighting during sleep, so apply it again,
+        # after giving them a few seconds to reconnect
+        sleep 10
+    elif [[ "$PROFILE" == "$LAST_PROFILE" ]]; then
+        exit 0
+    fi
 fi
 
-LAST_PROFILE=$(cat "$STATE" 2>/dev/null)
-[[ "$PROFILE" == "$LAST_PROFILE" ]] && exit 0
-
 run_openrgb "$PROFILE"
-echo "$PROFILE" > "$STATE"
+RESULT=$?
+
+# A missing OpenRGB is retried every minute. A bad profile is not, since each
+# attempt re-scans the hardware; it is retried when the schedule next changes.
+[[ $RESULT -ne 127 ]] && printf '%s\n' "$PROFILE" "$ASLEEP" > "$STATE"
+exit "$RESULT"
